@@ -1,0 +1,116 @@
+name: Build VOIDSMITH
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: build
+  cancel-in-progress: true
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Pick newest zip and unpack
+        run: |
+          newest=""
+          newest_ts=0
+          while IFS= read -r -d '' f; do
+            ts=$(git log -1 --format=%ct -- "$f")
+            ts=${ts:-0}
+            if [ "$ts" -ge "$newest_ts" ]; then
+              newest="$f"
+              newest_ts="$ts"
+            fi
+          done < <(find . -maxdepth 1 -type f -iname '*.zip' -print0)
+          [ -n "$newest" ] || { echo "zip 파일을 못 찾았어"; exit 1; }
+          echo "Using: $newest"
+          mkdir -p tmp dist
+          unzip -o "$newest" -d tmp
+          idx=$(find tmp -name index.html -not -path '*/__MACOSX/*' | head -n 1)
+          [ -n "$idx" ] || { echo "zip 안에 index.html이 없어"; exit 1; }
+          cp -r "$(dirname "$idx")"/. dist/
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist
+          if-no-files-found: error
+
+  web:
+    needs: prepare
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: site
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deployment
+        uses: actions/deploy-pages@v4
+
+  apk:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Create Android project
+        run: |
+          npm init -y
+          npm i @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
+          npx cap init VOIDSMITH com.voidsmith.app --web-dir dist
+          npx cap add android
+
+      - name: App icon (실패해도 계속 진행)
+        continue-on-error: true
+        run: |
+          if [ -f dist/icon.png ]; then
+            npm i -D @capacitor/assets
+            mkdir -p assets
+            cp dist/icon.png assets/icon-only.png
+            npx capacitor-assets generate --android --iconBackgroundColor '#1a1440' --iconBackgroundColorDark '#1a1440'
+          fi
+
+      - name: Sync
+        run: npx cap sync android
+
+      - name: Build debug APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VOIDSMITH-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
